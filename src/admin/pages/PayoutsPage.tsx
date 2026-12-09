@@ -108,6 +108,7 @@ export default function WithdrawalsPage({ mode }: { mode: "pending" | "log" }) {
           .eq("user_id", d.user_id);
       }
 
+      const amtLabel = formatMoney(Number(d.amount_usd), d.profile?.currency);
       if (newStatus === "rejected") {
         await notifyEmail({
           send: sendEmail,
@@ -115,7 +116,25 @@ export default function WithdrawalsPage({ mode }: { mode: "pending" | "log" }) {
           email: d.profile?.email,
           intent: "payout_rejected",
           subject: "Your withdrawal was rejected",
-          body: `Your withdrawal of ${formatMoney(Number(d.amount_usd), d.profile?.currency)} was rejected and the amount has been refunded to your balance.`,
+          body: `Your withdrawal of ${amtLabel} was rejected and the amount has been refunded to your balance.`,
+        });
+      } else if (newStatus === "failed") {
+        await notifyEmail({
+          send: sendEmail,
+          userId: d.user_id,
+          email: d.profile?.email,
+          intent: "payout_rejected",
+          subject: "Your withdrawal failed",
+          body: `Your withdrawal of ${amtLabel} could not be completed and the amount has been refunded to your balance.`,
+        });
+      } else if (newStatus === "canceled") {
+        await notifyEmail({
+          send: sendEmail,
+          userId: d.user_id,
+          email: d.profile?.email,
+          intent: "payout_rejected",
+          subject: "Your withdrawal was canceled",
+          body: `Your withdrawal of ${amtLabel} was canceled and the amount has been refunded to your balance.`,
         });
       }
     }
