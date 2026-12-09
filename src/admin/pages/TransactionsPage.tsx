@@ -26,6 +26,7 @@ type Tx = {
   status: string;
   method?: string;
   type: "deposit" | "withdrawal";
+  auth_code_verified?: boolean;
   created_at: string;
   profiles?: { full_name?: string; email?: string; currency?: string };
 };
@@ -98,7 +99,7 @@ export default function TransactionsPage() {
   }, [rows, status, type]);
 
   const openConfirm = (tx: Tx, newStatus: "approved" | "rejected") => {
-    setSendEmail(true); // default checked every time the modal opens
+    setSendEmail(true);
     setPending({ tx, newStatus });
   };
 
@@ -119,7 +120,7 @@ export default function TransactionsPage() {
         .update({ status: newStatus })
         .eq("id", tx.id)
         .eq("status", "pending")
-        .select("id")
+        .select("id, auth_code_verified")
         .maybeSingle();
 
       if (error) {
@@ -133,7 +134,10 @@ export default function TransactionsPage() {
         return;
       }
 
-      if (newStatus === "approved") {
+      const amt = Number(tx.amount_usd);
+
+      if (tx.type === "deposit" && newStatus === "approved") {
+        // Deposits credit balance on approve
         const { data: p, error: profileErr } = await supabase
           .from("profiles")
           .select("total_balance, deposit")
@@ -143,37 +147,43 @@ export default function TransactionsPage() {
         if (profileErr || !p) {
           toast.error("Approved, but couldn't load profile to update balance. Contact support.");
         } else {
-          const amt = Number(tx.amount_usd);
-          if (tx.type === "deposit") {
+          await supabase
+            .from("profiles")
+            .update({
+              total_balance: Number((p as any).total_balance || 0) + amt,
+              deposit: Number((p as any).deposit || 0) + amt,
+            })
+            .eq("user_id", tx.user_id);
+        }
+      }
+
+      // Withdrawals: balance is debited ONLY when the user finishes the code gate
+      // (auth_code_verified) and the tx enters pending. Approve must NOT debit again.
+      // Reject/cancel of a verified withdrawal refunds the held amount.
+      if (tx.type === "withdrawal" && newStatus === "rejected") {
+        const wasVerified = !!(updatedTx as any).auth_code_verified || !!tx.auth_code_verified;
+        if (wasVerified) {
+          const { data: p, error: profileErr } = await supabase
+            .from("profiles")
+            .select("total_balance")
+            .eq("user_id", tx.user_id)
+            .maybeSingle();
+
+          if (profileErr || !p) {
+            toast.error("Rejected, but couldn't refund balance. Contact support.");
+          } else {
             await supabase
               .from("profiles")
               .update({
                 total_balance: Number((p as any).total_balance || 0) + amt,
-                deposit: Number((p as any).deposit || 0) + amt,
               })
-              .eq("user_id", tx.user_id);
-          } else if (tx.type === "withdrawal") {
-            const current = Number((p as any).total_balance || 0);
-            const next = current - amt;
-
-            if (next < 0) {
-              await supabase.from("transactions").update({ status: "pending" }).eq("id", tx.id);
-              toast.error(`Insufficient balance to approve (current: ${current}, requested: ${amt}).`);
-              setPending(null);
-              load();
-              return;
-            }
-
-            await supabase
-              .from("profiles")
-              .update({ total_balance: next })
               .eq("user_id", tx.user_id);
           }
         }
       }
 
       // Status-change email (only when the checkbox is on)
-      const amtLabel = formatMoney(Number(tx.amount_usd), tx.profiles?.currency);
+      const amtLabel = formatMoney(amt, tx.profiles?.currency);
       const isDeposit = tx.type === "deposit";
 
       if (newStatus === "approved") {
@@ -200,7 +210,7 @@ export default function TransactionsPage() {
             : "Your withdrawal was rejected",
           body: isDeposit
             ? `Your deposit of ${amtLabel} was rejected.`
-            : `Your withdrawal of ${amtLabel} was rejected.`,
+            : `Your withdrawal of ${amtLabel} was rejected and any held amount has been returned to your balance.`,
         });
       }
 
@@ -219,7 +229,6 @@ export default function TransactionsPage() {
         <p className="text-sm text-muted-foreground">{filtered.length} entries</p>
       </div>
 
-      {/* Filters */}
       <div className="flex flex-wrap gap-2">
         <Select value={type} onValueChange={setType}>
           <SelectTrigger className="w-36"><SelectValue /></SelectTrigger>
@@ -240,7 +249,6 @@ export default function TransactionsPage() {
         </Select>
       </div>
 
-      {/* Mobile card layout */}
       {loading ? (
         <p className="text-center text-muted-foreground py-10">Loading…</p>
       ) : filtered.length === 0 ? (
@@ -250,7 +258,6 @@ export default function TransactionsPage() {
           {filtered.map((tx) => (
             <Card key={tx.id}>
               <CardContent className="p-4 space-y-3">
-                {/* Top row — user and amount */}
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <p className="text-sm font-semibold truncate">
@@ -265,7 +272,6 @@ export default function TransactionsPage() {
                   </p>
                 </div>
 
-                {/* Middle row — type, method, date */}
                 <div className="flex items-center gap-3 text-xs text-muted-foreground flex-wrap">
                   <span className="inline-flex items-center gap-1 capitalize font-medium text-foreground">
                     {tx.type === "deposit"
@@ -277,7 +283,6 @@ export default function TransactionsPage() {
                   <span>· {new Date(tx.created_at).toLocaleString()}</span>
                 </div>
 
-                {/* Bottom row — status and actions */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <StatusBadge status={tx.status} />
                   {tx.status === "pending" && (
@@ -301,7 +306,6 @@ export default function TransactionsPage() {
         </div>
       )}
 
-      {/* Confirmation modal — status change + optional email */}
       <Dialog open={!!pending} onOpenChange={(open) => !open && closeConfirm()}>
         <DialogContent className="max-w-sm rounded-2xl sm:rounded-2xl">
           <DialogHeader>
