@@ -3,11 +3,21 @@ import { supabase as supabaseTyped } from "@/lib/supabaseClient";
 const supabase: any = supabaseTyped;
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { StatusBadge } from "../components/StatusBadge";
 import { toast } from "sonner";
 import { ArrowDownToLine, ArrowUpFromLine } from "lucide-react";
 import { formatMoney } from "@/lib/currency";
+import { notifyEmail } from "../lib/notifyEmail";
 
 type Tx = {
   id: string;
@@ -20,11 +30,19 @@ type Tx = {
   profiles?: { full_name?: string; email?: string; currency?: string };
 };
 
+type PendingAction = {
+  tx: Tx;
+  newStatus: "approved" | "rejected";
+};
+
 export default function TransactionsPage() {
   const [rows, setRows] = useState<Tx[]>([]);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState("all");
   const [type, setType] = useState("all");
+  const [pending, setPending] = useState<PendingAction | null>(null);
+  const [sendEmail, setSendEmail] = useState(true);
+  const [busy, setBusy] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -66,7 +84,10 @@ export default function TransactionsPage() {
     setLoading(false);
   };
 
-  useEffect(() => { document.title = "Admin · Transactions"; load(); }, []);
+  useEffect(() => {
+    document.title = "Admin · Transactions";
+    load();
+  }, []);
 
   const filtered = useMemo(() => {
     return rows.filter((r) => {
@@ -76,69 +97,119 @@ export default function TransactionsPage() {
     });
   }, [rows, status, type]);
 
-  const review = async (tx: Tx, newStatus: string) => {
-    // Atomic guard: this update only matches (and only returns a row) if the
-    // transaction is still "pending" at the moment this runs. If someone
-    // already approved/rejected it — including from WithdrawalsPage — this
-    // returns null and we stop before touching any balance.
-    const { data: updatedTx, error } = await supabase
-      .from("transactions")
-      .update({ status: newStatus })
-      .eq("id", tx.id)
-      .eq("status", "pending")
-      .select("id")
-      .maybeSingle();
+  const openConfirm = (tx: Tx, newStatus: "approved" | "rejected") => {
+    setSendEmail(true); // default checked every time the modal opens
+    setPending({ tx, newStatus });
+  };
 
-    if (error) return toast.error(error.message);
-    if (!updatedTx) {
-      toast.error("This transaction was already processed elsewhere.");
-      load();
-      return;
-    }
+  const closeConfirm = () => {
+    if (busy) return;
+    setPending(null);
+  };
 
-    if (newStatus === "approved") {
-      // Fresh read, not the value cached in this page's state.
-      const { data: p, error: profileErr } = await supabase
-        .from("profiles")
-        .select("total_balance, deposit")
-        .eq("user_id", tx.user_id)
+  const confirmReview = async () => {
+    if (!pending || busy) return;
+    const { tx, newStatus } = pending;
+    setBusy(true);
+
+    try {
+      // Atomic guard: only matches if still pending
+      const { data: updatedTx, error } = await supabase
+        .from("transactions")
+        .update({ status: newStatus })
+        .eq("id", tx.id)
+        .eq("status", "pending")
+        .select("id")
         .maybeSingle();
 
-      if (profileErr || !p) {
-        toast.error("Approved, but couldn't load profile to update balance. Contact support.");
-      } else {
-        const amt = Number(tx.amount_usd);
-        if (tx.type === "deposit") {
-          await supabase
-            .from("profiles")
-            .update({
-              total_balance: Number((p as any).total_balance || 0) + amt,
-              deposit: Number((p as any).deposit || 0) + amt,
-            })
-            .eq("user_id", tx.user_id);
-        } else if (tx.type === "withdrawal") {
-          const current = Number((p as any).total_balance || 0);
-          const next = current - amt;
+      if (error) {
+        toast.error(error.message);
+        return;
+      }
+      if (!updatedTx) {
+        toast.error("This transaction was already processed elsewhere.");
+        setPending(null);
+        load();
+        return;
+      }
 
-          if (next < 0) {
-            // Don't silently clamp to 0 — roll the approval back so it can
-            // be re-reviewed instead of hiding a shortfall.
-            await supabase.from("transactions").update({ status: "pending" }).eq("id", tx.id);
-            toast.error(`Insufficient balance to approve (current: ${current}, requested: ${amt}).`);
-            load();
-            return;
+      if (newStatus === "approved") {
+        const { data: p, error: profileErr } = await supabase
+          .from("profiles")
+          .select("total_balance, deposit")
+          .eq("user_id", tx.user_id)
+          .maybeSingle();
+
+        if (profileErr || !p) {
+          toast.error("Approved, but couldn't load profile to update balance. Contact support.");
+        } else {
+          const amt = Number(tx.amount_usd);
+          if (tx.type === "deposit") {
+            await supabase
+              .from("profiles")
+              .update({
+                total_balance: Number((p as any).total_balance || 0) + amt,
+                deposit: Number((p as any).deposit || 0) + amt,
+              })
+              .eq("user_id", tx.user_id);
+          } else if (tx.type === "withdrawal") {
+            const current = Number((p as any).total_balance || 0);
+            const next = current - amt;
+
+            if (next < 0) {
+              await supabase.from("transactions").update({ status: "pending" }).eq("id", tx.id);
+              toast.error(`Insufficient balance to approve (current: ${current}, requested: ${amt}).`);
+              setPending(null);
+              load();
+              return;
+            }
+
+            await supabase
+              .from("profiles")
+              .update({ total_balance: next })
+              .eq("user_id", tx.user_id);
           }
-
-          await supabase
-            .from("profiles")
-            .update({ total_balance: next })
-            .eq("user_id", tx.user_id);
         }
       }
-    }
 
-    toast.success(`Marked ${newStatus}`);
-    load();
+      // Status-change email (only when the checkbox is on)
+      const amtLabel = formatMoney(Number(tx.amount_usd), tx.profiles?.currency);
+      const isDeposit = tx.type === "deposit";
+
+      if (newStatus === "approved") {
+        await notifyEmail({
+          send: sendEmail,
+          userId: tx.user_id,
+          email: tx.profiles?.email,
+          intent: isDeposit ? "deposit_approved" : "payout_approved",
+          subject: isDeposit
+            ? "Your deposit has been approved"
+            : "Your withdrawal has been approved",
+          body: isDeposit
+            ? `Your deposit of ${amtLabel} has been approved and credited to your account.`
+            : `Your withdrawal of ${amtLabel} has been approved and is being processed.`,
+        });
+      } else {
+        await notifyEmail({
+          send: sendEmail,
+          userId: tx.user_id,
+          email: tx.profiles?.email,
+          intent: isDeposit ? "deposit_rejected" : "payout_rejected",
+          subject: isDeposit
+            ? "Your deposit was rejected"
+            : "Your withdrawal was rejected",
+          body: isDeposit
+            ? `Your deposit of ${amtLabel} was rejected.`
+            : `Your withdrawal of ${amtLabel} was rejected.`,
+        });
+      }
+
+      toast.success(`Marked ${newStatus}`);
+      setPending(null);
+      load();
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -190,9 +261,8 @@ export default function TransactionsPage() {
                     </p>
                   </div>
                   <p className="text-sm font-bold shrink-0">
-  {tx.profiles?.currency} {Number(tx.amount_usd).toLocaleString()}
-</p>
-
+                    {tx.profiles?.currency} {Number(tx.amount_usd).toLocaleString()}
+                  </p>
                 </div>
 
                 {/* Middle row — type, method, date */}
@@ -212,16 +282,13 @@ export default function TransactionsPage() {
                   <StatusBadge status={tx.status} />
                   {tx.status === "pending" && (
                     <div className="flex gap-2">
-                      <Button
-                        size="sm"
-                        onClick={() => review(tx, "approved")}
-                      >
+                      <Button size="sm" onClick={() => openConfirm(tx, "approved")}>
                         Approve
                       </Button>
                       <Button
                         size="sm"
                         variant="destructive"
-                        onClick={() => review(tx, "rejected")}
+                        onClick={() => openConfirm(tx, "rejected")}
                       >
                         Reject
                       </Button>
@@ -233,6 +300,53 @@ export default function TransactionsPage() {
           ))}
         </div>
       )}
+
+      {/* Confirmation modal — status change + optional email */}
+      <Dialog open={!!pending} onOpenChange={(open) => !open && closeConfirm()}>
+        <DialogContent className="max-w-sm rounded-2xl sm:rounded-2xl">
+          <DialogHeader>
+            <DialogTitle>
+              {pending?.newStatus === "approved" ? "Approve" : "Reject"} this{" "}
+              {pending?.tx.type === "deposit" ? "deposit" : "withdrawal"}?
+            </DialogTitle>
+            <DialogDescription>
+              {pending && (
+                <>
+                  {formatMoney(Number(pending.tx.amount_usd), pending.tx.profiles?.currency)}
+                  {" · "}
+                  {pending.tx.profiles?.full_name || pending.tx.profiles?.email || "User"}
+                </>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox
+              checked={sendEmail}
+              onCheckedChange={(v) => setSendEmail(v === true)}
+            />
+            Send email notification
+            {pending?.tx.profiles?.email ? ` to ${pending.tx.profiles.email}` : ""}
+          </label>
+
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={closeConfirm} disabled={busy}>
+              Cancel
+            </Button>
+            <Button
+              variant={pending?.newStatus === "rejected" ? "destructive" : "default"}
+              onClick={() => void confirmReview()}
+              disabled={busy}
+            >
+              {busy
+                ? "Working…"
+                : pending?.newStatus === "approved"
+                ? "Confirm approve"
+                : "Confirm reject"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
