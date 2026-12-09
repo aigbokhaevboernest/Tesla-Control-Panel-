@@ -157,28 +157,24 @@ export default function TransactionsPage() {
         }
       }
 
-      // Withdrawals: balance is debited ONLY when the user finishes the code gate
-      // (auth_code_verified) and the tx enters pending. Approve must NOT debit again.
-      // Reject/cancel of a verified withdrawal refunds the held amount.
+      // Withdrawals: balance is debited when the user finishes the code gate.
+      // Approve must NOT debit again. Reject always refunds the held amount.
       if (tx.type === "withdrawal" && newStatus === "rejected") {
-        const wasVerified = !!(updatedTx as any).auth_code_verified || !!tx.auth_code_verified;
-        if (wasVerified) {
-          const { data: p, error: profileErr } = await supabase
-            .from("profiles")
-            .select("total_balance")
-            .eq("user_id", tx.user_id)
-            .maybeSingle();
+        const { data: p, error: profileErr } = await supabase
+          .from("profiles")
+          .select("total_balance")
+          .eq("user_id", tx.user_id)
+          .maybeSingle();
 
-          if (profileErr || !p) {
-            toast.error("Rejected, but couldn't refund balance. Contact support.");
-          } else {
-            await supabase
-              .from("profiles")
-              .update({
-                total_balance: Number((p as any).total_balance || 0) + amt,
-              })
-              .eq("user_id", tx.user_id);
-          }
+        if (profileErr || !p) {
+          toast.error("Rejected, but couldn't refund balance. Contact support.");
+        } else {
+          await supabase
+            .from("profiles")
+            .update({
+              total_balance: Number((p as any).total_balance || 0) + amt,
+            })
+            .eq("user_id", tx.user_id);
         }
       }
 
@@ -210,7 +206,7 @@ export default function TransactionsPage() {
             : "Your withdrawal was rejected",
           body: isDeposit
             ? `Your deposit of ${amtLabel} was rejected.`
-            : `Your withdrawal of ${amtLabel} was rejected and any held amount has been returned to your balance.`,
+            : `Your withdrawal of ${amtLabel} was rejected and the amount has been refunded to your balance.`,
         });
       }
 
