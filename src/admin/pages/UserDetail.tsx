@@ -16,7 +16,7 @@ import { BillingEmailModal } from "../components/BillingEmailModal";
 import { toast } from "sonner";
 import {
   Trash2, Ban, CheckCircle2, AlertTriangle, ArrowLeft, KeyRound, ShieldAlert,
-  Sparkles, Briefcase, TrendingUp, TrendingDown, BarChart2, DollarSign, Mail,
+  Sparkles, Briefcase, TrendingUp, TrendingDown, BarChart2, DollarSign, Mail, Gauge,
 } from "lucide-react";
 import { formatMoney } from "@/lib/currency";
 import { notifyEmail } from "../lib/notifyEmail";
@@ -639,6 +639,15 @@ function CustomEmailCard({ userId, userEmail }: { userId: string; userEmail?: st
   );
 }
 
+// Turns a limit input string into a number (null = no limit). Returns undefined if invalid.
+const parseLimitInput = (v: string): number | null | undefined => {
+  const t = v.trim();
+  if (!t) return null;
+  const n = Number(t);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return n === 0 ? null : n;
+};
+
 // ─── Main UserDetail ──────────────────────────────────────────────────────────
 export default function UserDetail() {
   const { id } = useParams();
@@ -650,6 +659,9 @@ export default function UserDetail() {
   const [selectedCurrency, setSelectedCurrency] = useState<string>("USD");
   const [codes, setCodes] = useState<Record<CodeType, string>>({ auth: "", cot: "", tax: "" });
   const [codeToggles, setCodeToggles] = useState<Record<CodeType, boolean>>({ auth: true, cot: false, tax: false });
+  // Withdrawal limits (empty string = no limit)
+  const [limits, setLimits] = useState({ min: "", max: "", daily: "" });
+  const [savingLimits, setSavingLimits] = useState(false);
   const [traders, setTraders] = useState<any[]>([]);
   // Super Admin = has role "admin" in user_roles. Cannot be blocked or deleted.
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
@@ -679,6 +691,11 @@ export default function UserDetail() {
     setAccountLevel((u as any).account_level || "Basic");
     setSelectedCurrency((u as any).currency || "USD");
     setAssignedId((u as any).assigned_expert_id || "");
+    setLimits({
+      min: (u as any).withdraw_min_amount != null ? String((u as any).withdraw_min_amount) : "",
+      max: (u as any).withdraw_max_amount != null ? String((u as any).withdraw_max_amount) : "",
+      daily: (u as any).withdraw_daily_limit != null ? String((u as any).withdraw_daily_limit) : "",
+    });
     if (c) {
       setCodes({
         auth: (c as any).auth_code || "",
@@ -715,6 +732,31 @@ export default function UserDetail() {
     plaintext_password: user.plaintext_password,
     currency: selectedCurrency,
   }, "Profile updated");
+
+  const saveLimitsNow = async (values: { min: string; max: string; daily: string }) => {
+    const min = parseLimitInput(values.min);
+    const max = parseLimitInput(values.max);
+    const daily = parseLimitInput(values.daily);
+    if (min === undefined || max === undefined || daily === undefined) {
+      return toast.error("Limits must be valid positive numbers (leave blank for no limit)");
+    }
+    if (min !== null && max !== null && min > max) {
+      return toast.error("Minimum can't be greater than the maximum per withdrawal");
+    }
+    if (max !== null && daily !== null && max > daily) {
+      return toast.error("Maximum per withdrawal can't be greater than the daily limit");
+    }
+    if (min !== null && daily !== null && min > daily) {
+      return toast.error("Minimum can't be greater than the daily limit");
+    }
+
+    setSavingLimits(true);
+    await updateProfile(
+      { withdraw_min_amount: min, withdraw_max_amount: max, withdraw_daily_limit: daily },
+      "Withdrawal limits saved",
+    );
+    setSavingLimits(false);
+  };
 
   const requestToggleSuspend = () => {
     setConfirmAction(user.status === "suspended" ? "unsuspend" : "suspend");
@@ -1084,6 +1126,58 @@ If you have questions, contact support@teslagrowthequity.com.
           <div><Label>New Password</Label><Input type="text" value={pwd} onChange={(e) => setPwd(e.target.value)} /></div>
           <div><Label>Confirm Password</Label><Input type="text" value={pwd2} onChange={(e) => setPwd2(e.target.value)} /></div>
           <div className="sm:col-span-2"><Button onClick={updatePwd}>Update Password</Button></div>
+        </CardContent>
+      </Card>
+
+      {/* Withdrawal Limits */}
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Gauge className="h-4 w-4 text-teal-500" /> Withdrawal Limits ({cur || "—"})
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-xs text-muted-foreground">
+            Applied to this user's withdrawal requests. Leave a field blank for no limit.
+            Amounts are in the same units as the user's balance.
+          </p>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div>
+              <Label className="text-[12px]">Minimum per withdrawal</Label>
+              <Input
+                type="number" min={0} step="0.01" placeholder="No minimum" className="mt-1"
+                value={limits.min}
+                onChange={(e) => setLimits({ ...limits, min: e.target.value })}
+              />
+            </div>
+            <div>
+              <Label className="text-[12px]">Maximum per withdrawal</Label>
+              <Input
+                type="number" min={0} step="0.01" placeholder="No maximum" className="mt-1"
+                value={limits.max}
+                onChange={(e) => setLimits({ ...limits, max: e.target.value })}
+              />
+            </div>
+            <div>
+              <Label className="text-[12px]">Daily limit (total)</Label>
+              <Input
+                type="number" min={0} step="0.01" placeholder="No daily limit" className="mt-1"
+                value={limits.daily}
+                onChange={(e) => setLimits({ ...limits, daily: e.target.value })}
+              />
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={savingLimits} onClick={() => saveLimitsNow(limits)}>
+              {savingLimits ? "Saving…" : "Save Limits"}
+            </Button>
+            <Button
+              size="sm" variant="outline" disabled={savingLimits}
+              onClick={() => { const cleared = { min: "", max: "", daily: "" }; setLimits(cleared); saveLimitsNow(cleared); }}
+            >
+              Remove All Limits
+            </Button>
+          </div>
         </CardContent>
       </Card>
 
