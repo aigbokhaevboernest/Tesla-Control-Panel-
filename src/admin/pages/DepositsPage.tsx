@@ -89,14 +89,13 @@ export default function DepositsPage({ mode }: { mode: "pending" | "log" }) {
       if (newStatus === "approved") {
         const amt = Number(d.amount_usd);
 
-        // Credit BOTH: the deposit balance and the total balance.
-        const { error: profErr } = await supabase
-          .from("profiles")
-          .update({
-            deposit: Number(d.profile?.deposit || 0) + amt,
-            total_balance: Number(d.profile?.total_balance || 0) + amt,
-          } as any)
-          .eq("user_id", d.user_id);
+        // Credit BOTH the deposit total and the balance with one atomic server
+        // increment. The old code wrote "balance as loaded when this page opened
+        // + amount", which wiped out any withdrawal/credit made since then.
+        const { error: profErr } = await (supabase as any).rpc("admin_credit_deposit", {
+          _user_id: d.user_id,
+          _amount: amt,
+        });
         if (profErr) toast.error(`Balance update failed: ${profErr.message}`);
 
         await notifyEmail({

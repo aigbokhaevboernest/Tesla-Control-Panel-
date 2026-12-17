@@ -114,67 +114,58 @@ export default function TransactionsPage() {
     setBusy(true);
 
     try {
-      // Atomic guard: only matches if still pending
-      const { data: updatedTx, error } = await supabase
-        .from("transactions")
-        .update({ status: newStatus })
-        .eq("id", tx.id)
-        .eq("status", "pending")
-        .select("id, auth_code_verified")
-        .maybeSingle();
-
-      if (error) {
-        toast.error(error.message);
-        return;
-      }
-      if (!updatedTx) {
-        toast.error("This transaction was already processed elsewhere.");
-        setPending(null);
-        load();
-        return;
-      }
-
       const amt = Number(tx.amount_usd);
 
-      if (tx.type === "deposit" && newStatus === "approved") {
-        // Deposits credit balance on approve
-        const { data: p, error: profileErr } = await supabase
-          .from("profiles")
-          .select("total_balance, deposit")
-          .eq("user_id", tx.user_id)
-          .maybeSingle();
-
-        if (profileErr || !p) {
-          toast.error("Approved, but couldn't load profile to update balance. Contact support.");
-        } else {
-          await supabase
-            .from("profiles")
-            .update({
-              total_balance: Number((p as any).total_balance || 0) + amt,
-              deposit: Number((p as any).deposit || 0) + amt,
-            })
-            .eq("user_id", tx.user_id);
+      if (tx.type === "withdrawal") {
+        // One atomic server call: confirms the withdrawal is still pending and
+        // debits/refunds the user's balance at most once. Approve never debits
+        // again (it was debited at code verification); Reject refunds once.
+        const { error } = await (supabase as any).rpc("admin_set_withdrawal_status", {
+          _tx_id: tx.id,
+          _new_status: newStatus,
+          _expected_status: "pending",
+        });
+        if (error) {
+          if (String(error.message).includes("STALE_STATUS")) {
+            toast.error("This transaction was already processed elsewhere.");
+            setPending(null);
+            load();
+            return;
+          }
+          toast.error(error.message);
+          return;
         }
-      }
-
-      // Withdrawals: balance is debited when the user finishes the code gate.
-      // Approve must NOT debit again. Reject always refunds the held amount.
-      if (tx.type === "withdrawal" && newStatus === "rejected") {
-        const { data: p, error: profileErr } = await supabase
-          .from("profiles")
-          .select("total_balance")
-          .eq("user_id", tx.user_id)
+      } else {
+        // Deposit: atomic guard, only matches if still pending so it can't be
+        // credited twice.
+        const { data: updatedTx, error } = await supabase
+          .from("transactions")
+          .update({ status: newStatus })
+          .eq("id", tx.id)
+          .eq("status", "pending")
+          .select("id")
           .maybeSingle();
 
-        if (profileErr || !p) {
-          toast.error("Rejected, but couldn't refund balance. Contact support.");
-        } else {
-          await supabase
-            .from("profiles")
-            .update({
-              total_balance: Number((p as any).total_balance || 0) + amt,
-            })
-            .eq("user_id", tx.user_id);
+        if (error) {
+          toast.error(error.message);
+          return;
+        }
+        if (!updatedTx) {
+          toast.error("This transaction was already processed elsewhere.");
+          setPending(null);
+          load();
+          return;
+        }
+
+        if (newStatus === "approved") {
+          // Atomic increment on the server, never "balance I loaded earlier + amount".
+          const { error: creditErr } = await (supabase as any).rpc("admin_credit_deposit", {
+            _user_id: tx.user_id,
+            _amount: amt,
+          });
+          if (creditErr) {
+            toast.error(`Approved, but couldn't credit the balance: ${creditErr.message}. Contact support.`);
+          }
         }
       }
 

@@ -946,8 +946,26 @@ If you have questions, contact support@teslagrowthequity.com.
       return;
     }
 
-    await supabase.from("transactions").update({ status: "awaiting_code" } as never)
-      .eq("user_id", id!).eq("type", "withdrawal").eq("status", "pending");
+    // Pending withdrawals were already debited at verification. Send each back
+    // to awaiting_code THROUGH the server function so the debit is refunded;
+    // the user is debited again (once) when they resume and finish verifying.
+    // A raw status update here left the money debited, so resuming debited twice.
+    const { data: pendingWithdrawals } = await supabase
+      .from("transactions")
+      .select("id")
+      .eq("user_id", id!)
+      .eq("type", "withdrawal")
+      .eq("status", "pending");
+    for (const w of pendingWithdrawals ?? []) {
+      const { error: wdErr } = await (supabase as any).rpc("admin_set_withdrawal_status", {
+        _tx_id: w.id,
+        _new_status: "awaiting_code",
+        _expected_status: "pending",
+      });
+      if (wdErr && !String(wdErr.message).includes("STALE_STATUS")) {
+        toast.error(`Couldn't move a withdrawal back to awaiting code: ${wdErr.message}`);
+      }
+    }
 
     if (sendEmail) {
       const defaults = codeEmailDefaults(type, value);
