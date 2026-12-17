@@ -50,105 +50,79 @@ export default function WithdrawalsPage({ mode }: { mode: "pending" | "log" }) {
   }, [mode]);
 
   const review = async (d: Row, newStatus: string) => {
-    // Atomic guard: only succeeds if this row is still in the status we
-    // expect right now. This is what stops the same withdrawal from being
-    // processed twice — whether from a double-click here, or because it's
-    // also open in another admin tab. If 0 rows come back, someone already
-    // changed it since this page loaded.
-    const { data: updatedTx, error } = await supabase
-      .from("transactions")
-      .update({ status: newStatus })
-      .eq("id", d.id)
-      .eq("status", d.status)
-      .select("id")
-      .maybeSingle();
+    // One atomic server call. It locks the withdrawal, checks that it is still
+    // in the status this page loaded (so a double-click or a second admin tab
+    // can't process it twice), and debits/refunds the user's balance AT MOST
+    // ONCE per withdrawal no matter how many times the status is flipped
+    // (rejected -> failed -> cancelled no longer refunds three times, and
+    // moving back to approved takes the money again).
+    const target = newStatus === "canceled" ? "cancelled" : newStatus;
+    const { data: result, error } = await (supabase as any).rpc("admin_set_withdrawal_status", {
+      _tx_id: d.id,
+      _new_status: target,
+      _expected_status: d.status,
+    });
 
-    if (error) return toast.error(error.message);
-    if (!updatedTx) {
-      toast.error("This withdrawal was already changed elsewhere. Refreshing…");
-      load();
-      return;
+    if (error) {
+      if (String(error.message).includes("STALE_STATUS")) {
+        toast.error("This withdrawal was already changed elsewhere. Refreshing…");
+        load();
+        return;
+      }
+      return toast.error(error.message);
     }
 
-    if (newStatus === "approved") {
-      // No balance deduction here — it already happened when the user
-      // completed code verification (see Withdraw.tsx's verify()).
-      // Approval here is purely a status change + notification.
+    const action: string = result?.balance_action ?? "none";
+    const refunded = action === "refunded";
+    const amtLabel = formatMoney(Number(d.amount_usd), d.profile?.currency);
+    const refundNote = refunded ? " and the amount has been refunded to your balance" : "";
+
+    if (target === "approved") {
       await notifyEmail({
         send: sendEmail,
         userId: d.user_id,
         email: d.profile?.email,
         intent: "payout_approved",
         subject: "Your withdrawal has been approved",
-        body: `Your withdrawal of ${formatMoney(Number(d.amount_usd), d.profile?.currency)} has been approved and is being processed.`,
+        body: `Your withdrawal of ${amtLabel} has been approved and is being processed.`,
       });
-    } else if (newStatus === "rejected" || newStatus === "failed" || newStatus === "canceled") {
-      // Balance was already debited at verification time, before this
-      // request ever reached admin. Since the withdrawal isn't going
-      // through, refund it back rather than leaving the user short.
-      //
-      // Note: if this row is being moved OUT of "approved" (e.g. admin
-      // approved by mistake, then corrects it to rejected), this refund
-      // is still correct — the money was debited once at verification and
-      // never re-debited at approval, so one refund here fully reverses it.
-      const { data: freshProfile, error: profileErr } = await supabase
-        .from("profiles")
-        .select("total_balance")
-        .eq("user_id", d.user_id)
-        .maybeSingle();
-
-      if (profileErr) {
-        toast.error(`Marked ${newStatus}, but couldn't read balance to refund: ${profileErr.message}. Contact support.`);
-      } else {
-        const current = Number(freshProfile?.total_balance || 0);
-        const amt = Number(d.amount_usd);
-        await supabase
-          .from("profiles")
-          .update({ total_balance: current + amt } as any)
-          .eq("user_id", d.user_id);
-      }
-
-      const amtLabel = formatMoney(Number(d.amount_usd), d.profile?.currency);
-      if (newStatus === "rejected") {
-        await notifyEmail({
-          send: sendEmail,
-          userId: d.user_id,
-          email: d.profile?.email,
-          intent: "payout_rejected",
-          subject: "Your withdrawal was rejected",
-          body: `Your withdrawal of ${amtLabel} was rejected and the amount has been refunded to your balance.`,
-        });
-      } else if (newStatus === "failed") {
-        await notifyEmail({
-          send: sendEmail,
-          userId: d.user_id,
-          email: d.profile?.email,
-          intent: "payout_rejected",
-          subject: "Your withdrawal failed",
-          body: `Your withdrawal of ${amtLabel} could not be completed and the amount has been refunded to your balance.`,
-        });
-      } else if (newStatus === "canceled") {
-        await notifyEmail({
-          send: sendEmail,
-          userId: d.user_id,
-          email: d.profile?.email,
-          intent: "payout_rejected",
-          subject: "Your withdrawal was canceled",
-          body: `Your withdrawal of ${amtLabel} was canceled and the amount has been refunded to your balance.`,
-        });
-      }
+    } else if (target === "rejected") {
+      await notifyEmail({
+        send: sendEmail,
+        userId: d.user_id,
+        email: d.profile?.email,
+        intent: "payout_rejected",
+        subject: "Your withdrawal was rejected",
+        body: `Your withdrawal of ${amtLabel} was rejected${refundNote}.`,
+      });
+    } else if (target === "failed") {
+      await notifyEmail({
+        send: sendEmail,
+        userId: d.user_id,
+        email: d.profile?.email,
+        intent: "payout_rejected",
+        subject: "Your withdrawal failed",
+        body: `Your withdrawal of ${amtLabel} could not be completed${refundNote}.`,
+      });
+    } else if (target === "cancelled") {
+      await notifyEmail({
+        send: sendEmail,
+        userId: d.user_id,
+        email: d.profile?.email,
+        intent: "payout_rejected",
+        subject: "Your withdrawal was canceled",
+        body: `Your withdrawal of ${amtLabel} was canceled${refundNote}.`,
+      });
     }
 
-    // In-place update instead of refetching. Refetching in "pending" mode
-    // re-runs the .eq("status", "pending") filter, which is exactly what
-    // was making a row vanish the instant its status changed — the row
-    // (and its action buttons) would drop out of the query results before
-    // anyone could look at it again or change it further. Updating the
-    // already-loaded row's status locally keeps it visible and actionable,
-    // regardless of mode, matching how Transactions.tsx never removes a
-    // row from view just because its status changed.
-    setRows((prev) => prev.map((r) => (r.id === d.id ? { ...r, status: newStatus } : r)));
-    toast.success(`Marked ${newStatus}`);
+    // In-place update instead of refetching, so the row (and its action
+    // buttons) doesn't vanish from "pending" mode the instant it changes.
+    setRows((prev) => prev.map((r) => (r.id === d.id ? { ...r, status: target } : r)));
+    toast.success(
+      action === "refunded" ? `Marked ${target} · balance refunded`
+      : action === "debited" ? `Marked ${target} · balance debited again`
+      : `Marked ${target}`,
+    );
   };
 
   // bank_details is a jsonb OBJECT (written by Withdraw.tsx's bank tab as
@@ -209,7 +183,7 @@ export default function WithdrawalsPage({ mode }: { mode: "pending" | "log" }) {
             const isApproved = d.status === "approved";
             const isRejected = d.status === "rejected";
             const isFailed = d.status === "failed";
-            const isCanceled = d.status === "canceled";
+            const isCanceled = d.status === "cancelled" || d.status === "canceled";
 
             return (
               <Card key={d.id} className="w-full shadow-sm">
@@ -283,7 +257,7 @@ export default function WithdrawalsPage({ mode }: { mode: "pending" | "log" }) {
                       variant="outline"
                       disabled={isCanceled}
                       className={cn("w-full", isCanceled && "opacity-40 cursor-not-allowed")}
-                      onClick={() => review(d, "canceled")}
+                      onClick={() => review(d, "cancelled")}
                     >
                       Cancel
                     </Button>
